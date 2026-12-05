@@ -9,6 +9,8 @@ interface CliOptions {
   pageStartOverride: number | null;
   shouldDelete: boolean;
   cleanOlx: boolean;
+  cleanIncomplete: boolean;
+  cleanOrphanImages: boolean;
   sampleLimit: number | null;
   allSites: boolean;
 }
@@ -29,21 +31,47 @@ function parseCliArgs(argv: string[]): CliOptions {
   const deleteArg = argv.find((arg) => arg.startsWith("--delete="));
   const shouldDelete = deleteArg ? deleteArg.split("=")[1] === "true" : false;
   const cleanOlx = argv.includes("--clean-olx");
+  const cleanIncomplete = argv.includes("--clean-incomplete");
+  const cleanOrphanImages = argv.includes("--clean-orphan-images");
   const allSites = argv.includes("--all-sites");
 
-  return { pageStartOverride, shouldDelete, cleanOlx, sampleLimit, allSites };
+  return {
+    pageStartOverride,
+    shouldDelete,
+    cleanOlx,
+    cleanIncomplete,
+    cleanOrphanImages,
+    sampleLimit,
+    allSites,
+  };
 }
 
 async function runCrawler(): Promise<void> {
   const args = process.argv.slice(2);
-  const { pageStartOverride, shouldDelete, cleanOlx, sampleLimit, allSites } =
-    parseCliArgs(args);
+  const {
+    pageStartOverride,
+    shouldDelete,
+    cleanOlx,
+    cleanIncomplete,
+    cleanOrphanImages,
+    sampleLimit,
+    allSites,
+  } = parseCliArgs(args);
 
   await getAdapter().ensureSchema();
   await CrawlerRunsRepository.init();
 
   Logger.info(
-    { args, pageStartOverride, shouldDelete, cleanOlx, sampleLimit, allSites },
+    {
+      args,
+      pageStartOverride,
+      shouldDelete,
+      cleanOlx,
+      cleanIncomplete,
+      cleanOrphanImages,
+      sampleLimit,
+      allSites,
+    },
     "Crawler initialized",
   );
 
@@ -61,6 +89,20 @@ async function runCrawler(): Promise<void> {
     return;
   }
 
+  if (cleanIncomplete) {
+    const res = await ImoveisRepository.deleteIncompleteInBatch();
+    Logger.info(res, "Deleted incomplete listings from imoveis_temp");
+    await CrawlerRunsRepository.flushLogs();
+    return;
+  }
+
+  if (cleanOrphanImages) {
+    const res = await ImoveisRepository.cleanOrphanImagesInBatch();
+    Logger.info(res, "Cleaned orphan PocketBase image references from imoveis_temp");
+    await CrawlerRunsRepository.flushLogs();
+    return;
+  }
+
   try {
     const cleaned = await ImoveisRepository.deleteInvalidOlxInBatch();
     if (cleaned.deleted > 0) {
@@ -70,6 +112,21 @@ async function runCrawler(): Promise<void> {
     Logger.warn(
       { err: err instanceof Error ? err.message : String(err) },
       "Failed to clean invalid OLX listings before crawl",
+    );
+  }
+
+  try {
+    const cleanedIncomplete = await ImoveisRepository.deleteIncompleteInBatch();
+    if (cleanedIncomplete.deleted > 0) {
+      Logger.info(
+        cleanedIncomplete,
+        "Cleaned incomplete listings from imoveis_temp",
+      );
+    }
+  } catch (err) {
+    Logger.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      "Failed to clean incomplete listings before crawl",
     );
   }
 

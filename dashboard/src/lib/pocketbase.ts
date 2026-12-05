@@ -47,6 +47,10 @@ export interface AuthSessionUser {
   role: AuthRole;
 }
 
+export const UNTITLED_IMOVEL_LABEL = "Imóvel sem título";
+
+const NON_NEIGHBORHOOD_KEYS = new Set(["cond", "condominio", "iptu"]);
+
 export interface ImovelImage {
   fullUrl: string;
   thumbUrl: string;
@@ -536,29 +540,67 @@ export function normalizeImovelRecord(
   );
   const rawCity = toTrimmedString(record.city, rawFeatures.city);
   const city = normalizeCityName(rawCity);
-  const neighborhood = normalizeNeighborhood(
-    rawNeighborhood,
-    city,
-    knownCities,
-  );
   const rawPropertyType = toTrimmedString(
     record.property_type,
     rawFeatures.propertyType,
   );
-  const address =
-    toTrimmedString(rawFeatures.address) ||
-    [neighborhood || rawNeighborhood, city].filter(Boolean).join(", ");
   let textDescription = toTrimmedString(record.text_description);
   if (textDescription.startsWith("{")) {
-    const parsedDesc = parseJsonObject(textDescription);
-    if (typeof parsedDesc.title === "string" && parsedDesc.title.trim()) {
-      textDescription = parsedDesc.title.trim();
+    try {
+      const parsed = JSON.parse(textDescription);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const parsedTitle = (parsed as Record<string, unknown>).title;
+        textDescription =
+          typeof parsedTitle === "string" ? parsedTitle.trim() : "";
+      }
+    } catch {
+      // Keep non-JSON text as-is.
     }
   }
   const title =
     textDescription ||
     toTrimmedString(rawFeatures.title) ||
-    "Imóvel sem título";
+    UNTITLED_IMOVEL_LABEL;
+  const rawFeatureNeighborhood = toTrimmedString(rawFeatures.neighborhood);
+  const rawFeatureAddress = toTrimmedString(rawFeatures.address);
+  const neighborhoodCandidates = [
+    rawNeighborhood,
+    rawFeatureNeighborhood !== rawNeighborhood ? rawFeatureNeighborhood : "",
+    rawFeatureAddress,
+    extractExplicitBairroFromTitle(title),
+    extractNeighborhoodFromImoveisScUrl(ref),
+  ];
+  let neighborhood = "";
+  for (const candidate of neighborhoodCandidates) {
+    if (!candidate) continue;
+    const normalized = normalizeNeighborhood(candidate, city, knownCities);
+    if (normalized) {
+      neighborhood = normalized;
+      break;
+    }
+  }
+  const safeFeatureAddress =
+    rawFeatureAddress && !isPropertySpecNoise(rawFeatureAddress)
+      ? rawFeatureAddress
+      : "";
+  const safeRawNeighborhood =
+    rawNeighborhood && !isPropertySpecNoise(rawNeighborhood)
+      ? rawNeighborhood
+      : "";
+  const fallbackLocation = neighborhood || safeRawNeighborhood;
+  const cityKey = city ? normalizeLocationKey(city) : "";
+  const escapedCityKey = cityKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const fallbackEndsWithCity =
+    Boolean(cityKey) &&
+    Boolean(fallbackLocation) &&
+    new RegExp(
+      `(?:^|[,\\-–—/])\\s*${escapedCityKey}(?:\\s*[-–—/]\\s*[a-z]{2})?$`,
+    ).test(normalizeLocationKey(fallbackLocation));
+  const address =
+    safeFeatureAddress ||
+    [fallbackLocation, fallbackEndsWithCity ? "" : city]
+      .filter(Boolean)
+      .join(", ");
   const propertyType = normalizePropertyType(rawPropertyType, title, ref);
 
   const localPref = localPrefs?.[id];
@@ -599,12 +641,14 @@ export function normalizeLocationKey(value: string): string {
     .trim()
     .replace(/\s+/g, " ")
     .normalize("NFD")
-    .replace(/\p{Diacritic}/gu, "")
+    .replace(/\p{Mark}/gu, "")
     .toLowerCase();
 }
 
 const STREET_PREFIX_REGEX =
-  /^(?:rua|r\.|av\.?|avenida|servidao|servidão|travessa|estrada|rodovia|alameda|praca|praça|loteamento)\s+/i;
+  /^(?:rua|r\.|av\.?|avenida|servidao|servidão|travessa|estrada|rod\.?|rodovia|alameda|praca|praça|loteamento)\s+/i;
+const DATE_NEIGHBORHOOD_REGEX =
+  /^\d{1,2}[º°ª]?\s+de\s+(?:janeiro|fevereiro|marco|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)\b/;
 const STATE_OR_COUNTRY_KEYS = new Set([
   "sc",
   "santa catarina",
@@ -617,6 +661,125 @@ const STATE_OR_COUNTRY_KEYS = new Set([
   "brasil",
   "brazil",
 ]);
+
+export function isPropertySpecNoise(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  const key = normalizeLocationKey(trimmed);
+
+  if (
+    /(?:^|[\s\d·•∙‧|])m(?:²|2)(?=$|[\s·•∙‧|,.;)!?])/i.test(trimmed) ||
+    /\b\d+(?:[.,]\d+)?\s*(?:m2|m²|metros?\s+quadrados?)(?=$|[\s·•∙‧|,.;)!?])/i.test(
+      trimmed,
+    )
+  ) {
+    return true;
+  }
+
+  if (
+    /\b\d+\s*(?:quartos?|dormitorios?|dorms?|suites?|banheiros?|baths?|vagas?|garagens?|garagem|wc|lavabos?)\b/.test(
+      key,
+    )
+  ) {
+    return true;
+  }
+
+  if (/^\d+(?:[.,]\d+)?\s*m?\.{0,3}$/.test(key)) {
+    return true;
+  }
+
+  if (
+    /r\s*\$/i.test(trimmed) ||
+    /^(?:cond(?:ominio)?\.?|iptu|taxa)\s*(?:[:–\-•]|\d)/i.test(key) ||
+    NON_NEIGHBORHOOD_KEYS.has(key.replace(/[.,;:!?]+$/g, ""))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export function isInvalidNeighborhood(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length < 2 || trimmed.length > 55) return true;
+  if (trimmed.split(/\s+/).length > 7) return true;
+  if (!/\p{L}/u.test(trimmed)) return true;
+  if (isPropertySpecNoise(trimmed)) return true;
+  if (/(?:\.{2,}|…|https?:\/\/|www\.|<[^>]+>|@)/i.test(trimmed)) return true;
+  if (STREET_PREFIX_REGEX.test(trimmed)) return true;
+
+  const key = normalizeLocationKey(trimmed);
+  if (/^\d/.test(key) && !DATE_NEIGHBORHOOD_REGEX.test(key)) return true;
+
+  if (
+    /\b\d+[º°ª]?\s*(?:andar|piso|bloco|torre|apto?\.?|apartamento|sala|cj\.?|conjunto|lote)\b/i.test(
+      trimmed,
+    ) ||
+    /\b(?:apto?\.?|bloco|torre|andar|sala|lote|n[º°]?)\s*\d+\b/i.test(trimmed)
+  ) {
+    return true;
+  }
+
+  if (/\d{4,}|\d+[.,]\d{2}\b/.test(key)) return true;
+
+  if (
+    /\b(?:dormitorios?|dorms?|suites?|banheiros?|vagas?|garagens?|garagem|iptu|aluguel|locacao|mobiliad[oa]s?|semimobiliad[oa]s?|churrasqueira|sacada|elevador|piscina|portaria|lavanderia|cozinha|armarios?|sob\s+consulta|\/mes|mensal|diaria|temporada)\b/.test(
+      key,
+    )
+  ) {
+    return true;
+  }
+
+  if (
+    /^(?:cond|condominio|iptu|quartos?|apartamentos?|apto?s?|casas?|kitnets?|kitinetes?|quitinetes?|studios?|estudios?|lofts?|coberturas?|sobrados?|geminados?|germinados?|galpoes?|galpao|terrenos?|lotes?|salas?|lojas?|chacaras?|sitios?|fazendas?|pousadas?|chales?|imovel|imoveis|residencial|comercial|predio|edificio|alugo|aluga[\s-]?se|alugar|vende[\s-]?se|venda|vender|nao\s+informad[oa]|indisponivel|outros?|n\/a|sem\s+bairro|desconhecido|pronto\s+para\s+morar|otimo\s+estado|excelente\s+estado|otima\s+localizacao|excelente\s+localizacao)$/.test(
+      key,
+    )
+  ) {
+    return true;
+  }
+
+  if (
+    /^(?:(?:alug[ao]|aluga[\s-]?se|alugamos|vende[\s-]?se|vendemos|locacao\s+de|disponivel|oportunidade|lancamento|imperdivel|perto\s+d[eao]|localizad[oa])\b|(?:otim[oa]|excelente|lind[oa]|ampl[oa])\s+(?:localizacao|estado|apto?\.?|apartamento|casa|imovel|oportunidade|kitnet|sala|sobrado|ponto)\b|proxim[oa]\s+(?:a|ao|as|aos|de|do|da)\b|(?:apartamento|apto\.?|kitnet|kitinete|quitinete|studio|estudio|loft|cobertura|sobrado|geminado|germinado|galpao|sala\s+comercial|ponto\s+comercial|imovel)\b|casa\s+(?:para|pra|com|de\s+\d|em|no|na|terrea|ampla|proxima)\b)/.test(
+      key,
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function extractExplicitBairroFromTitle(title: string): string {
+  const match = title.match(
+    /\bbairro\s+([A-Za-zÀ-ÿ\s\-]+?)(?=\s+(?:em|com|para|pra|por|dispon[ií]vel|pr[oó]ximo|compost[oa]|contendo|mobiliad[oa]|semimobiliad[oa])\b|\s*[,.\-|!?:()]|$)/i,
+  );
+  return match?.[1]?.trim() ?? "";
+}
+
+function extractNeighborhoodFromImoveisScUrl(ref: string): string {
+  if (!ref) return "";
+  try {
+    const url = new URL(ref);
+    const host = url.hostname.toLowerCase();
+    if (host !== "imoveis-sc.com.br" && !host.endsWith(".imoveis-sc.com.br")) {
+      return "";
+    }
+    const segments = url.pathname.split("/").filter(Boolean);
+    if (
+      segments.length !== 5 ||
+      !/^(?:alugar|comprar|temporada)$/i.test(segments[1] ?? "") ||
+      !/\.html$/i.test(segments[4] ?? "")
+    ) {
+      return "";
+    }
+    const slug = decodeURIComponent(segments[3] ?? "")
+      .replace(/-/g, " ")
+      .trim();
+    return slug ? toTitleCasePt(slug) : "";
+  } catch {
+    return "";
+  }
+}
 
 export function normalizeCityName(rawCity: string): string {
   return rawCity
@@ -755,7 +918,7 @@ export function normalizeNeighborhood(
   }
 
   const rawParts = cleanedRaw
-    .split(/\s*,\s*/)
+    .split(/\s*(?:,|[·•∙‧|])\s*/)
     .flatMap((part) => {
       const subParts = part.split(/\s*(?:\s[-–—]\s|\/)\s*/);
       return subParts.length > 1 ? subParts : [part];
@@ -763,20 +926,20 @@ export function normalizeNeighborhood(
     .map((part) => cleanNeighborhoodSegment(part, cityKeys))
     .filter(Boolean);
 
-  const nonCityParts = rawParts.filter((part) => {
+  const validParts = rawParts.filter((part) => {
     if (/^\d+[a-z]?$/i.test(part)) return false;
+    if (isInvalidNeighborhood(part)) return false;
     const key = normalizeLocationKey(part);
     if (!key) return false;
+    if (NON_NEIGHBORHOOD_KEYS.has(key)) return false;
     return !isKnownCitySegment(key, cityKeys);
   });
 
-  if (nonCityParts.length === 0) return "";
+  if (validParts.length === 0) return "";
 
-  const nonStreetParts = nonCityParts.filter(
-    (part) => !STREET_PREFIX_REGEX.test(part),
-  );
-  const chosen = nonStreetParts[0] ?? nonCityParts[0] ?? "";
-  return cleanNeighborhoodSegment(chosen, cityKeys);
+  const chosen = validParts[0] ?? "";
+  const final = cleanNeighborhoodSegment(chosen, cityKeys);
+  return final && !isInvalidNeighborhood(final) ? final : "";
 }
 
 const PROPERTY_TYPE_RULES: Array<[RegExp, string]> = [
@@ -890,7 +1053,7 @@ export function buildCanonicalGroups(values: string[]): CanonicalGroupOption[] {
     let bestScore = -1;
 
     for (const [variant, count] of group.variants.entries()) {
-      const hasAccents = /\p{Diacritic}/u.test(variant.normalize("NFD"));
+      const hasAccents = /\p{Mark}/u.test(variant.normalize("NFD"));
       const score =
         (hasAccents ? 1000 : 0) +
         (isWellCapitalized(variant) ? 500 : 0) +
@@ -925,10 +1088,40 @@ function parseOptionalFilterNum(value: string): number | null {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
+export function resolveActiveImageSrc(
+  img: ImovelImage,
+  failedUrls: Record<string, boolean>,
+): string | null {
+  if (!failedUrls[img.thumbUrl]) return img.thumbUrl;
+  if (img.fullUrl !== img.thumbUrl && !failedUrls[img.fullUrl]) {
+    return img.fullUrl;
+  }
+  return null;
+}
+
+function hasMeaningfulText(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return normalizeLocationKey(trimmed) !== "imovel sem titulo";
+}
+
+export function isIncompleteImovel(
+  item: Pick<ImovelItem, "priceAluguel" | "textDescription" | "title">,
+): boolean {
+  const hasPrice =
+    typeof item.priceAluguel === "number" &&
+    Number.isFinite(item.priceAluguel) &&
+    item.priceAluguel > 0;
+  const hasDescription =
+    hasMeaningfulText(item.textDescription) || hasMeaningfulText(item.title);
+  return !hasPrice || !hasDescription;
+}
+
 export function filterAndSortImoveis(
   items: ImovelItem[],
   filters: ImovelFilters,
   nowMs = Date.now(),
+  brokenImageIds?: ReadonlySet<string>,
 ): ImovelItem[] {
   const searchTerm = normalizeSearchText(filters.search.trim());
   const selectedCityKey = filters.city
@@ -946,6 +1139,7 @@ export function filterAndSortImoveis(
   const maxArea = parseOptionalFilterNum(filters.maxArea);
 
   const filtered = items.filter((item) => {
+    if (isIncompleteImovel(item)) return false;
     if (filters.visibilityMode === "active" && item.hidden) return false;
     if (filters.visibilityMode === "favorites" && (!item.favorite || item.hidden)) {
       return false;
@@ -972,7 +1166,12 @@ export function filterAndSortImoveis(
       return false;
     }
 
-    if (filters.onlyWithImages && item.images.length === 0) return false;
+    if (
+      filters.onlyWithImages &&
+      (item.images.length === 0 || brokenImageIds?.has(item.id))
+    ) {
+      return false;
+    }
     if (filters.onlyRecentlyUpdated) {
       const days = getDaysSince(item.updated || item.created, nowMs);
       if (days === null || days >= RECENTLY_UPDATED_DAYS) return false;
@@ -1104,6 +1303,7 @@ function normalizeCrawlerLogRecord(record: Record<string, unknown>): CrawlerLogI
 export interface DashboardSnapshot {
   listings: ListingItem[];
   imoveis: ImovelItem[];
+  incompleteImovelIds: string[];
   runs: CrawlerRunItem[];
   logs: CrawlerLogItem[];
   runsAvailable: boolean;
@@ -1146,9 +1346,22 @@ export async function fetchDashboardSnapshot(
     const city = normalizeCityName(toTrimmedString(rec.city, rawFeatures.city));
     if (city) knownCities.add(city);
   }
-  const imoveis = rawImoveis.map((rec) =>
-    normalizeImovelRecord(rec, pb.baseURL, listingsById, localPrefs, knownCities),
-  );
+  const imoveis: ImovelItem[] = [];
+  const incompleteImovelIds: string[] = [];
+  for (const rec of rawImoveis) {
+    const item = normalizeImovelRecord(
+      rec,
+      pb.baseURL,
+      listingsById,
+      localPrefs,
+      knownCities,
+    );
+    if (isIncompleteImovel(item)) {
+      if (item.id) incompleteImovelIds.push(item.id);
+    } else {
+      imoveis.push(item);
+    }
+  }
 
   let runs: CrawlerRunItem[] = [];
   let runsAvailable = true;
@@ -1185,6 +1398,7 @@ export async function fetchDashboardSnapshot(
   return {
     listings,
     imoveis,
+    incompleteImovelIds,
     runs,
     logs,
     runsAvailable,

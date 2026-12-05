@@ -11,15 +11,21 @@ import {
   DEFAULT_FILTERS,
   DEFAULT_POCKETBASE_URL,
   deleteImovelRecords,
+  fetchDashboardSnapshot,
   filterAndSortImoveis,
   getAuthSessionUser,
   getSavedPocketBaseUrl,
+  isIncompleteImovel,
+  isInvalidNeighborhood,
   isInvalidOlxRef,
+  isPropertySpecNoise,
   normalizeCityName,
   normalizeImovelRecord,
   normalizeNeighborhood,
   normalizePropertyType,
+  resolveActiveImageSrc,
   setRuntimeConfigForTest,
+  UNTITLED_IMOVEL_LABEL,
   type ImovelItem,
 } from "../pocketbase";
 
@@ -786,5 +792,389 @@ describe("normalizeNeighborhood and normalizeCityName", () => {
         knownCities,
       ),
     ).toBe("João Pessoa");
+  });
+
+  test("resolveActiveImageSrc falls back from thumbUrl to fullUrl and brokenImageIds filters onlyWithImages", () => {
+    const img = {
+      fullUrl: "https://pb.example.com/api/files/imoveis_temp/r1/a.webp",
+      thumbUrl:
+        "https://pb.example.com/api/files/imoveis_temp/r1/a.webp?thumb=480x360",
+    };
+
+    expect(resolveActiveImageSrc(img, {})).toBe(img.thumbUrl);
+    expect(resolveActiveImageSrc(img, { [img.thumbUrl]: true })).toBe(
+      img.fullUrl,
+    );
+    expect(
+      resolveActiveImageSrc(img, { [img.thumbUrl]: true, [img.fullUrl]: true }),
+    ).toBeNull();
+
+    const items = [
+      {
+        id: "ok",
+        ref: "https://olx.com.br/imoveis/1",
+        title: "Apto 1",
+        textDescription: "Apto 1",
+        portalName: "olx-imoveis",
+        idListing: "l1",
+        priceAluguel: 1500,
+        priceCondominio: 0,
+        priceIptu: 0,
+        totalPrice: 1500,
+        areaM2: 50,
+        pricePerM2: 30,
+        bedroom: 2,
+        bathroom: 1,
+        garage: 1,
+        neighborhood: "Centro",
+        city: "Joinville",
+        address: "Centro, Joinville",
+        propertyType: "Apartamento",
+        images: [img],
+        favorite: false,
+        hidden: false,
+        rawFeatures: {},
+        created: "2026-11-22T10:00:00Z",
+        updated: "2026-11-22T10:00:00Z",
+      },
+      {
+        id: "broken",
+        ref: "https://olx.com.br/imoveis/2",
+        title: "Apto 2",
+        textDescription: "Apto 2",
+        portalName: "olx-imoveis",
+        idListing: "l1",
+        priceAluguel: 1600,
+        priceCondominio: 0,
+        priceIptu: 0,
+        totalPrice: 1600,
+        areaM2: 55,
+        pricePerM2: 29.09,
+        bedroom: 2,
+        bathroom: 1,
+        garage: 1,
+        neighborhood: "Centro",
+        city: "Joinville",
+        address: "Centro, Joinville",
+        propertyType: "Apartamento",
+        images: [img],
+        favorite: false,
+        hidden: false,
+        rawFeatures: {},
+        created: "2026-11-22T10:00:00Z",
+        updated: "2026-11-22T10:00:00Z",
+      },
+    ];
+
+    expect(
+      filterAndSortImoveis(
+        items,
+        { ...DEFAULT_FILTERS, onlyWithImages: true },
+        Date.now(),
+        new Set(["broken"]),
+      ).map((i) => i.id),
+    ).toEqual(["ok"]);
+  });
+});
+
+describe("incomplete imoveis filtering and neighborhood sanitization", () => {
+  test("isIncompleteImovel detects missing price, condo-only price, and missing/placeholder title", () => {
+    expect(
+      isIncompleteImovel({
+        priceAluguel: 1800,
+        textDescription: "Apartamento Centro",
+        title: "Apartamento Centro",
+      }),
+    ).toBe(false);
+
+    expect(
+      isIncompleteImovel({
+        priceAluguel: 1800,
+        textDescription: "",
+        title: "Casa na Glória",
+      }),
+    ).toBe(false);
+
+    expect(
+      isIncompleteImovel({
+        priceAluguel: 0,
+        textDescription: "",
+        title: UNTITLED_IMOVEL_LABEL,
+      }),
+    ).toBe(true);
+
+    expect(
+      isIncompleteImovel({
+        priceAluguel: 0,
+        textDescription: "Apartamento com título válido",
+        title: "Apartamento com título válido",
+      }),
+    ).toBe(true);
+
+    expect(
+      isIncompleteImovel({
+        priceAluguel: 1500,
+        textDescription: "",
+        title: UNTITLED_IMOVEL_LABEL,
+      }),
+    ).toBe(true);
+  });
+
+  test("normalizeImovelRecord treats empty JSON text_description as untitled and flags incomplete", () => {
+    const item = normalizeImovelRecord(
+      {
+        id: "empty-json",
+        ref: "https://www.imoveis-sc.com.br/imovel/1.html",
+        text_description: "{}",
+        price_aluguel: 0,
+        price_condominio: 570,
+        features: { price_condominio: 570 },
+      },
+      "https://pb.example.com",
+    );
+
+    expect(item.textDescription).toBe("");
+    expect(item.title).toBe(UNTITLED_IMOVEL_LABEL);
+    expect(item.totalPrice).toBe(570);
+    expect(isIncompleteImovel(item)).toBe(true);
+  });
+
+  test("normalizeNeighborhood strips Cond/IPTU noise while preserving valid Condomínio names", () => {
+    expect(normalizeNeighborhood("Cond. R$ 570", "Joinville")).toBe("");
+    expect(normalizeNeighborhood("Cond", "Joinville")).toBe("");
+    expect(normalizeNeighborhood("Condomínio Solar", "Joinville")).toBe(
+      "Condomínio Solar",
+    );
+  });
+
+  test("filterAndSortImoveis excludes incomplete items even in visibilityMode all", () => {
+    const complete: ImovelItem = {
+      id: "valid-1",
+      ref: "https://www.imoveis-sc.com.br/1.html",
+      title: "Apartamento América",
+      textDescription: "Apartamento América",
+      portalName: "imoveis-sc",
+      idListing: "l1",
+      priceAluguel: 2200,
+      priceCondominio: 300,
+      priceIptu: 0,
+      totalPrice: 2500,
+      areaM2: 65,
+      pricePerM2: 33.85,
+      bedroom: 2,
+      bathroom: 1,
+      garage: 1,
+      neighborhood: "América",
+      city: "Joinville",
+      address: "América, Joinville",
+      propertyType: "Apartamento",
+      images: [],
+      favorite: false,
+      hidden: false,
+      rawFeatures: {},
+      created: "2026-11-22T10:00:00Z",
+      updated: "2026-11-22T10:00:00Z",
+    };
+
+    const condoOnlyNoTitle: ImovelItem = {
+      ...complete,
+      id: "incomplete-condo-only",
+      title: UNTITLED_IMOVEL_LABEL,
+      textDescription: "",
+      priceAluguel: 0,
+      priceCondominio: 570,
+      totalPrice: 570,
+      pricePerM2: null,
+    };
+
+    const hiddenComplete: ImovelItem = {
+      ...complete,
+      id: "valid-hidden",
+      hidden: true,
+    };
+
+    expect(
+      filterAndSortImoveis(
+        [complete, condoOnlyNoTitle, hiddenComplete],
+        { ...DEFAULT_FILTERS, visibilityMode: "all" },
+      ).map((i) => i.id),
+    ).toEqual(["valid-1", "valid-hidden"]);
+  });
+
+  test("fetchDashboardSnapshot partitions complete items into imoveis and incomplete IDs into incompleteImovelIds", async () => {
+    const mockRecords: Record<string, Array<Record<string, unknown>>> = {
+      listings: [
+        {
+          id: "lst-sc",
+          name: "imoveis-sc",
+          active: true,
+          last_page: 1,
+          url: "https://www.imoveis-sc.com.br",
+          max_pages: 50,
+          delay_ms: 2000,
+        },
+      ],
+      imoveis_temp: [
+        {
+          id: "complete-1",
+          ref: "https://www.imoveis-sc.com.br/1.html",
+          text_description: "Apartamento 2 quartos Centro",
+          price_aluguel: 2100,
+          city: "Joinville",
+          neighborhood: "Centro",
+        },
+        {
+          id: "inc-no-price",
+          ref: "https://www.imoveis-sc.com.br/2.html",
+          text_description: "Apartamento sob consulta",
+          price_aluguel: 0,
+          price_condominio: 570,
+        },
+        {
+          id: "inc-no-desc",
+          ref: "https://www.imoveis-sc.com.br/3.html",
+          text_description: "",
+          price_aluguel: 1800,
+        },
+        {
+          id: "inc-both",
+          ref: "https://www.imoveis-sc.com.br/4.html",
+          text_description: "{}",
+          price_aluguel: 0,
+        },
+      ],
+    };
+
+    const mockPb = {
+      baseURL: "https://pb.example.com",
+      collection: (name: string) => ({
+        getFullList: async () => mockRecords[name] ?? [],
+        getList: async () => ({ items: [] }),
+      }),
+    } as unknown as PocketBase;
+
+    const snapshot = await fetchDashboardSnapshot(mockPb);
+    expect(snapshot.imoveis.map((i) => i.id)).toEqual(["complete-1"]);
+    expect(snapshot.incompleteImovelIds).toEqual([
+      "inc-no-price",
+      "inc-no-desc",
+      "inc-both",
+    ]);
+  });
+});
+
+describe("bugged neighborhood rejection and recovery", () => {
+  test("normalizeNeighborhood rejects property spec strings, codes, streets, and ad-copy fragments", () => {
+    const buggedValues = [
+      "1 Quarto·1 Vaga·32m²",
+      "1 Quarto·1 Vaga·35m²",
+      "1 Quarto·1 Vaga·40m²",
+      "1 Quarto·2 Vagas·111...",
+      "2 Quartos • 1 Suíte • 2 Vagas • 66m²",
+      "32m²",
+      "2 Quartos",
+      "05432.001",
+      "89201-000",
+      "Rua Otto Boehm, 450, Joinville - SC",
+      "Apartamento com 2 quartos",
+      "Casa para alugar",
+      "Ótima localização",
+      "Próximo ao shopping",
+      "Não informado",
+    ];
+
+    for (const raw of buggedValues) {
+      expect(normalizeNeighborhood(raw, "Joinville", ["Joinville"])).toBe("");
+      expect(isInvalidNeighborhood(raw)).toBe(true);
+    }
+
+    expect(isPropertySpecNoise("1 Quarto·1 Vaga·32m²")).toBe(true);
+    expect(isPropertySpecNoise("1 Quarto·2 Vagas·111...")).toBe(true);
+    expect(isPropertySpecNoise("32m²")).toBe(true);
+    expect(isPropertySpecNoise("Condomínio Solar")).toBe(false);
+  });
+
+  test("normalizeNeighborhood preserves valid edge-case neighborhoods and recovers from dot-separated strings", () => {
+    const validCases: Array<[string, string]> = [
+      ["Condomínio Solar", "Condomínio Solar"],
+      ["Bela Vista", "Bela Vista"],
+      ["Linda Vista", "Linda Vista"],
+      ["Casa Branca", "Casa Branca"],
+      ["Casa Nova", "Casa Nova"],
+      ["13 de Maio", "13 de Maio"],
+      ["Quarto Centenário", "Quarto Centenário"],
+      ["Zona Industrial Norte", "Zona Industrial Norte"],
+      ["Costa e Silva", "Costa e Silva"],
+      ["América · 2 Quartos · 65m²", "América"],
+      ["Centro • Joinville", "Centro"],
+    ];
+
+    for (const [input, expected] of validCases) {
+      expect(
+        normalizeNeighborhood(input, "Joinville", ["Joinville"]),
+      ).toBe(expected);
+      expect(isInvalidNeighborhood(expected)).toBe(false);
+    }
+  });
+
+  test("normalizeImovelRecord recovers neighborhoods and prevents spec noise from leaking into address", () => {
+    const recoveredFromTitle = normalizeImovelRecord(
+      {
+        id: "sc-title",
+        ref: "https://www.imoveis-sc.com.br/joinville/alugar/apartamento/america/apto-1.html",
+        text_description: "Apartamento no Bairro América em Joinville",
+        price_aluguel: 2100,
+        neighborhood: "1 Quarto·1 Vaga·32m²",
+        city: "Joinville",
+        features: { address: "1 Quarto·1 Vaga·32m²" },
+      },
+      "https://pb.example.com",
+    );
+    expect(recoveredFromTitle.neighborhood).toBe("América");
+    expect(recoveredFromTitle.address).toBe("América, Joinville");
+
+    const recoveredFromUrl = normalizeImovelRecord(
+      {
+        id: "sc-url",
+        ref: "https://www.imoveis-sc.com.br/joinville/alugar/apartamento/boehmerwald/apto-123.html",
+        text_description: "Apartamento moderno 1 quarto",
+        price_aluguel: 1700,
+        neighborhood: "1 Quarto·1 Vaga·40m²",
+        city: "Joinville",
+        features: { address: "1 Quarto·1 Vaga·40m²" },
+      },
+      "https://pb.example.com",
+    );
+    expect(recoveredFromUrl.neighborhood).toBe("Boehmerwald");
+    expect(recoveredFromUrl.address).toBe("Boehmerwald, Joinville");
+
+    const unrecoverableSpec = normalizeImovelRecord(
+      {
+        id: "sc-none",
+        ref: "https://www.imoveis-sc.com.br/joinville/alugar/apartamento/apto-999.html",
+        text_description: "Apartamento compacto",
+        price_aluguel: 1500,
+        neighborhood: "1 Quarto·1 Vaga·32m²",
+        city: "Joinville",
+        features: { address: "1 Quarto·1 Vaga·32m²" },
+      },
+      "https://pb.example.com",
+    );
+    expect(unrecoverableSpec.neighborhood).toBe("");
+    expect(unrecoverableSpec.address).toBe("Joinville");
+
+    const streetOnly = normalizeImovelRecord(
+      {
+        id: "street-only",
+        ref: "https://sc.olx.com.br/norte-de-santa-catarina/imoveis/apto-2",
+        text_description: "Apartamento bem localizado",
+        price_aluguel: 2000,
+        neighborhood: "Rua Otto Boehm, 450, Joinville",
+        city: "Joinville",
+      },
+      "https://pb.example.com",
+    );
+    expect(streetOnly.neighborhood).toBe("");
+    expect(streetOnly.address).toBe("Rua Otto Boehm, 450, Joinville");
   });
 });

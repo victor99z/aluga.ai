@@ -2,6 +2,7 @@ import { randomUUID } from "crypto";
 import { getAdapter } from "../clients/db";
 import type { ListingRow } from "../clients/db-adapter";
 import type { ImovelData } from "../models/imovel";
+import { sanitizeNeighborhood } from "../utils/neighborhood";
 
 export type { ImovelRow, ListingRow, CrawlerRunRow } from "../clients/db-adapter";
 export type { ImovelData } from "../models/imovel";
@@ -59,6 +60,7 @@ function extractStructuredFields(featuresJson: string | null): {
     return empty;
   }
 
+  const city = nonEmptyString(features.city);
   return {
     price_aluguel: finiteOrZero(features.price_aluguel),
     price_iptu: finiteOrZero(features.price_iptu),
@@ -67,8 +69,11 @@ function extractStructuredFields(featuresJson: string | null): {
     bedroom: finiteOrZero(features.bedroom),
     bathroom: finiteOrZero(features.bathroom),
     garage: finiteOrZero(features.garage),
-    neighborhood: nonEmptyString(features.neighborhood),
-    city: nonEmptyString(features.city),
+    neighborhood: sanitizeNeighborhood(
+      nonEmptyString(features.neighborhood),
+      city,
+    ),
+    city,
     property_type: nonEmptyString(features.propertyType),
   };
 }
@@ -189,5 +194,18 @@ export class ImoveisRepository {
   static async deleteInvalidOlxInBatch() {
     const deleted = await getAdapter().deleteInvalidOlxImoveis();
     return { deleted };
+  }
+
+  static async deleteIncompleteInBatch() {
+    const deleted = await getAdapter().deleteIncompleteImoveis();
+    return { deleted };
+  }
+
+  static async cleanOrphanImagesInBatch() {
+    const adapter = getAdapter();
+    if (!adapter.cleanOrphanImages) {
+      return { checked: 0, repaired: 0, removedFiles: 0 };
+    }
+    return adapter.cleanOrphanImages();
   }
 }

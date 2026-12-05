@@ -192,6 +192,12 @@ export interface DbAdapter {
   deleteImovel(id: string): Promise<void>;
   deleteAllImoveis(): Promise<number>;
   deleteInvalidOlxImoveis(): Promise<number>;
+  deleteIncompleteImoveis(): Promise<number>;
+  cleanOrphanImages?(): Promise<{
+    checked: number;
+    repaired: number;
+    removedFiles: number;
+  }>;
   countImoveis(): Promise<number>;
   getImoveisPrices(): Promise<number[]>;
 

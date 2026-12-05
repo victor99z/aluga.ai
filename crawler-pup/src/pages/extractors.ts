@@ -1,4 +1,10 @@
 import type { Page } from "puppeteer";
+import {
+  extractNeighborhoodFromImoveisScUrl,
+  extractNeighborhoodFromTitle,
+  normalizeLocationKey,
+  sanitizeNeighborhood,
+} from "../utils/neighborhood";
 import { parseCurrencyToNumber } from "../utils/number";
 import { parseScTitle } from "../utils/sc-imoveis-tools";
 import {
@@ -193,13 +199,6 @@ export function flattenJsonLdBlocks(
   return result;
 }
 
-function extractNeighborhoodFromTitle(text: string): string | undefined {
-  const match = text.match(
-    /\bbairro\s+([A-Za-zÀ-ÿ0-9\s\-]+?)(?=\s+(?:em|com|para|pra|por|dispon[ií]vel|pr[oó]ximo|compost[oa]|contendo|mobiliad[oa]|semimobiliad[oa])\b|\s*[,.\-|!?:]|$)/i,
-  );
-  return match?.[1]?.trim() || undefined;
-}
-
 function extractLocationFields(
   address: Record<string, unknown> | undefined,
   titleText: string,
@@ -227,11 +226,17 @@ function extractLocationFields(
       ? scParsed.address
       : undefined;
 
+  const structuredLocality =
+    addrLocality &&
+    (!city || normalizeLocationKey(addrLocality) !== normalizeLocationKey(city))
+      ? addrLocality
+      : undefined;
+
   const neighborhood =
-    explicitBairro ??
-    titleParsed.neighborhood ??
-    (addrLocality && addrLocality !== city ? addrLocality : undefined) ??
-    scAddr;
+    sanitizeNeighborhood(explicitBairro, city) ??
+    sanitizeNeighborhood(structuredLocality, city) ??
+    sanitizeNeighborhood(titleParsed.neighborhood, city) ??
+    sanitizeNeighborhood(scAddr, city);
 
   return { neighborhood, city };
 }
@@ -267,6 +272,7 @@ function mergeTwoListings(
   base: ExtractedListing,
   incoming: ExtractedListing,
 ): ExtractedListing {
+  const mergedCity = pickString(base.features.city, incoming.features.city);
   return {
     ref: base.ref,
     text_description:
@@ -299,9 +305,11 @@ function mergeTwoListings(
         incoming.features.propertyType,
       ),
       neighborhood:
-        pickString(base.features.neighborhood, incoming.features.neighborhood) ??
-        "",
-      city: pickString(base.features.city, incoming.features.city),
+        pickString(
+          sanitizeNeighborhood(base.features.neighborhood, mergedCity),
+          sanitizeNeighborhood(incoming.features.neighborhood, mergedCity),
+        ) ?? "",
+      city: mergedCity,
       address: pickString(base.features.address, incoming.features.address),
       title: pickString(base.features.title, incoming.features.title),
     },
@@ -422,7 +430,10 @@ export function parseJsonLdBlocks(blocks: unknown[]): ExtractedListing[] {
               offerProps.garage ??
               titleParsed.garage ??
               scParsed.garage,
-            neighborhood: loc.neighborhood ?? "",
+            neighborhood:
+              loc.neighborhood ??
+              extractNeighborhoodFromImoveisScUrl(ref, loc.city) ??
+              "",
             city: loc.city,
           },
           images: normalizeImages(item.image),
@@ -453,9 +464,12 @@ export function parseJsonLdBlocks(blocks: unknown[]): ExtractedListing[] {
           bathroom: titleParsed.bathroom,
           garage: titleParsed.garage,
           neighborhood:
-            typeof block.contentLocation === "string"
-              ? block.contentLocation
-              : titleParsed.neighborhood,
+            sanitizeNeighborhood(
+              typeof block.contentLocation === "string"
+                ? block.contentLocation
+                : titleParsed.neighborhood,
+              titleParsed.city,
+            ) ?? extractNeighborhoodFromImoveisScUrl(ref, titleParsed.city),
           city: titleParsed.city,
         },
         images: normalizeImages(block.image),
@@ -572,7 +586,10 @@ export function parseJsonLdBlocks(blocks: unknown[]): ExtractedListing[] {
             blockProps.garage ??
             titleParsed.garage ??
             scParsed.garage,
-          neighborhood: loc.neighborhood ?? "",
+          neighborhood:
+            loc.neighborhood ??
+            extractNeighborhoodFromImoveisScUrl(ref, loc.city) ??
+            "",
           city: loc.city,
         },
         images: normalizeImages(node.image, apartment.image),
@@ -642,9 +659,30 @@ export async function extractDomCards(
           (el.tagName === "A" ? el.getAttribute("href") : null) ??
           "";
 
-        const imgEl = sel.image ? el.querySelector(sel.image) : null;
-        const image =
-          imgEl?.getAttribute("src") ?? imgEl?.getAttribute("data-src") ?? "";
+        const pickUrl = (raw: string | null | undefined): string => {
+          const val = raw?.trim() ?? "";
+          return !val || val.startsWith("data:") ? "" : val;
+        };
+        const firstSrcset = (raw: string | null | undefined): string =>
+          raw ? pickUrl(raw.split(",")[0]?.trim().split(/\s+/)[0]) : "";
+
+        let image = "";
+        if (sel.image) {
+          for (const imgEl of Array.from(el.querySelectorAll(sel.image))) {
+            image =
+              pickUrl(imgEl.getAttribute("src")) ||
+              pickUrl(imgEl.getAttribute("data-src")) ||
+              pickUrl(imgEl.getAttribute("data-lazy-src")) ||
+              firstSrcset(imgEl.getAttribute("srcset")) ||
+              firstSrcset(
+                imgEl
+                  .closest("picture")
+                  ?.querySelector("source[srcset]")
+                  ?.getAttribute("srcset"),
+              );
+            if (image) break;
+          }
+        }
 
         return {
           title: readText(el, sel.title),
@@ -652,7 +690,7 @@ export async function extractDomCards(
           address: readText(el, sel.address),
           price: readText(el, sel.price),
           extraPrice: readAllText(el, sel.extraPrice),
-          image: image.trim(),
+          image,
         };
       });
     },

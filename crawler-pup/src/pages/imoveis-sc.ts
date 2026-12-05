@@ -1,5 +1,12 @@
 import type { Page } from "puppeteer";
 import { Logger } from "../config/logger";
+import { isCompleteExtractedListing } from "../utils/imovel-validation";
+import {
+  extractNeighborhoodFromImoveisScUrl,
+  extractNeighborhoodFromTitle,
+  isPropertySpecNoise,
+  sanitizeNeighborhood,
+} from "../utils/neighborhood";
 import { parseCurrencyToNumber } from "../utils/number";
 import { parseScTitle } from "../utils/sc-imoveis-tools";
 import {
@@ -39,10 +46,10 @@ export const IMOVEIS_SC_SELECTORS: DomCardSelectors = {
     'article[class^="imovel"], div.flex.flex-col.border.overflow-hidden:has(a[href$=".html"])',
   title: "h2.imovel-titulo, h2, h3",
   href: 'h2.imovel-titulo a[href], a[href$=".html"]',
-  address: 'div.imovel-extra > strong, p[class*="truncate"]',
+  address: "div.imovel-extra > strong",
   price: 'span.imovel-preco small, p[class*="text-[24px]"]',
   extraPrice:
-    'p.text-sm.font-medium.text-foreground, div.imovel-extra, [class*="condo"], [class*="iptu"]',
+    'p.text-sm.font-medium.text-foreground, p[class*="truncate"], div.imovel-extra, [class*="condo"], [class*="iptu"]',
   image: "img[src]",
 };
 
@@ -62,13 +69,28 @@ export function mapImoveisScCard(
     ? rawIptuAndCondominioToNumbers(raw.title)
     : {};
   const rent = parseCurrencyToNumber(raw.price);
+  const parsedAddress =
+    parsed.address && parsed.address !== parsed.listingCode
+      ? parsed.address
+      : undefined;
+  const neighborhood =
+    sanitizeNeighborhood(raw.address, parsed.city) ??
+    extractNeighborhoodFromTitle(raw.title) ??
+    extractNeighborhoodFromImoveisScUrl(ref, parsed.city) ??
+    sanitizeNeighborhood(parsedAddress, parsed.city);
+  const trimmedAddress = raw.address.trim();
+  const safeRawAddress =
+    trimmedAddress && !isPropertySpecNoise(trimmedAddress)
+      ? trimmedAddress
+      : undefined;
 
   return {
     ref,
     text_description: raw.title,
     features: {
       ...parsed,
-      neighborhood: raw.address || parsed.address,
+      address: safeRawAddress ?? neighborhood,
+      neighborhood,
       price_aluguel: Number.isFinite(rent) ? rent : 0,
       price_condominio:
         extraPrices.price_condominio ?? titleExtraPrices.price_condominio,
@@ -269,7 +291,9 @@ export const getImoveisSc = (
           IMOVEIS_SC_SELECTORS,
           (raw) => mapImoveisScCard(raw, siteUrl),
         );
-        const merged = mergeListingsWithDom(fromJsonLd, fromDom);
+        const merged = mergeListingsWithDom(fromJsonLd, fromDom).filter(
+          isCompleteExtractedListing,
+        );
         return enrichImoveisScListings(page, merged);
       },
     },

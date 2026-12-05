@@ -83,7 +83,17 @@ function createMockPocketBase(overrides?: {
       update: async (id: string, data: Record<string, unknown>) => {
         const idx = imoveis.findIndex((i) => i.id === id);
         if (idx === -1) throw new ClientResponseError({ status: 404 });
-        imoveis[idx] = { ...imoveis[idx], ...data };
+        const cur = { ...imoveis[idx] };
+        const removeList = Array.isArray(data["images-"])
+          ? (data["images-"] as string[])
+          : [];
+        if (removeList.length > 0 && Array.isArray(cur.images)) {
+          cur.images = (cur.images as unknown[]).filter(
+            (entry) => typeof entry !== "string" || !removeList.includes(entry),
+          );
+        }
+        const { "images-": _removed, ...rest } = data;
+        imoveis[idx] = { ...cur, ...rest };
         return imoveis[idx];
       },
       delete: async (id: string) => {
@@ -335,6 +345,71 @@ describe("PocketBaseAdapter", () => {
     expect(mock.imoveis.map((i) => i.id)).toEqual(["valid-olx", "other-site"]);
   });
 
+  test("deleteIncompleteImoveis removes records without rent price or description while preserving valid ones", async () => {
+    const mock = createMockPocketBase({
+      imoveis: [
+        {
+          id: "valid-top",
+          ref: "https://www.imoveis-sc.com.br/1.html",
+          text_description: "Apartamento 2 quartos Centro",
+          price_aluguel: 2200,
+          features: {},
+        },
+        {
+          id: "valid-features-fallback",
+          ref: "https://www.chavesnamao.com.br/imovel/2/",
+          text_description: "",
+          price_aluguel: 0,
+          features: { price_aluguel: 1850, title: "Casa Bairro Glória" },
+        },
+        {
+          id: "missing-price",
+          ref: "https://www.imoveis-sc.com.br/3.html",
+          text_description: "Apartamento sem preço",
+          price_aluguel: 0,
+          features: {},
+        },
+        {
+          id: "condo-only",
+          ref: "https://www.imoveis-sc.com.br/4.html",
+          text_description: "",
+          price_aluguel: 0,
+          price_condominio: 570,
+          features: { price_condominio: 570 },
+        },
+        {
+          id: "untitled",
+          ref: "https://www.imoveis-sc.com.br/5.html",
+          text_description: "Imóvel sem título",
+          price_aluguel: 1500,
+          features: {},
+        },
+        {
+          id: "empty-json-desc",
+          ref: "https://www.imoveis-sc.com.br/6.html",
+          text_description: "{}",
+          price_aluguel: 1600,
+          features: {},
+        },
+        {
+          id: "missing-desc",
+          ref: "https://www.imoveis-sc.com.br/7.html",
+          text_description: "   ",
+          price_aluguel: 1700,
+          features: {},
+        },
+      ],
+    });
+    const adapter = new PocketBaseAdapter({ client: mock.client });
+
+    const deleted = await adapter.deleteIncompleteImoveis();
+    expect(deleted).toBe(5);
+    expect(mock.imoveis.map((i) => i.id)).toEqual([
+      "valid-top",
+      "valid-features-fallback",
+    ]);
+  });
+
   test("getImoveisPrices reads price_aluguel and falls back to features.price_aluguel", async () => {
     const mock = createMockPocketBase({
       imoveis: [
@@ -439,5 +514,107 @@ describe("PocketBaseAdapter", () => {
     expect(logs.length).toBe(1);
     expect(logs[0]?.level).toBe("error");
     expect(logs[0]?.message).toBe("Network failure");
+  });
+
+  test("updateImovel skips image re-upload when existing PocketBase files are healthy, and replaces 404 orphan files", async () => {
+    const mock = createMockPocketBase({
+      imoveis: [
+        {
+          id: "rec-ok",
+          collectionId: "pbc_imoveis",
+          ref: "https://example.com/ok",
+          images: ["healthy_abc.webp"],
+        },
+        {
+          id: "rec-404",
+          collectionId: "pbc_imoveis",
+          ref: "https://example.com/orphan",
+          images: ["missing_xyz.webp"],
+        },
+      ],
+    });
+    const downloadedUrls: string[] = [];
+    const fakeFile = new File(["bytes"], "fresh.webp", { type: "image/webp" });
+
+    const adapter = new PocketBaseAdapter({
+      client: mock.client,
+      uploadImages: true,
+      downloadImageFn: async (url) => {
+        downloadedUrls.push(url);
+        return fakeFile;
+      },
+      checkFileStatusFn: async (url) =>
+        url.includes("missing_xyz.webp") ? 404 : 200,
+    });
+
+    const okRef = await adapter.findImovelByRef("https://example.com/ok");
+    await adapter.updateImovel(okRef!.id, {
+      textDescription: "Updated ok",
+      features: "{}",
+      idListing: "l1",
+      images: JSON.stringify(["https://cdn.site/1.webp"]),
+      updated: new Date(),
+      priceAluguel: 1500,
+      priceIptu: 0,
+      priceCondominio: 0,
+      areaM2: 50,
+      bedroom: 2,
+      bathroom: 1,
+      garage: 0,
+    });
+    expect(downloadedUrls).toEqual([]);
+    expect(mock.imoveis[0]?.images).toEqual(["healthy_abc.webp"]);
+
+    const orphanRef = await adapter.findImovelByRef("https://example.com/orphan");
+    await adapter.updateImovel(orphanRef!.id, {
+      textDescription: "Updated orphan",
+      features: "{}",
+      idListing: "l1",
+      images: JSON.stringify(["https://cdn.site/new.webp"]),
+      updated: new Date(),
+      priceAluguel: 1600,
+      priceIptu: 0,
+      priceCondominio: 0,
+      areaM2: 55,
+      bedroom: 2,
+      bathroom: 1,
+      garage: 0,
+    });
+    expect(downloadedUrls).toEqual(["https://cdn.site/new.webp"]);
+    expect(Array.isArray(mock.imoveis[1]?.images)).toBe(true);
+    expect((mock.imoveis[1]?.images as File[])[0]?.name).toBe("fresh.webp");
+  });
+
+  test("cleanOrphanImages removes 404 filenames while keeping healthy and external entries", async () => {
+    const mock = createMockPocketBase({
+      imoveis: [
+        {
+          id: "rec-1",
+          collectionId: "pbc_imoveis",
+          images: ["missing_1.webp", "healthy_1.webp"],
+        },
+        {
+          id: "rec-2",
+          collectionId: "pbc_imoveis",
+          images: ["missing_2.webp"],
+        },
+        {
+          id: "rec-3",
+          collectionId: "pbc_imoveis",
+          images: ["https://cdn.site/ext.jpg"],
+        },
+      ],
+    });
+
+    const adapter = new PocketBaseAdapter({
+      client: mock.client,
+      checkFileStatusFn: async (url) => (url.includes("missing_") ? 404 : 200),
+    });
+
+    const stats = await adapter.cleanOrphanImages();
+    expect(stats).toEqual({ checked: 2, repaired: 2, removedFiles: 2 });
+    expect(mock.imoveis[0]?.images).toEqual(["healthy_1.webp"]);
+    expect(mock.imoveis[1]?.images).toEqual([]);
+    expect(mock.imoveis[2]?.images).toEqual(["https://cdn.site/ext.jpg"]);
   });
 });

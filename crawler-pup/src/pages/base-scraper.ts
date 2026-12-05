@@ -6,6 +6,7 @@ import { Logger } from "../config/logger";
 import { CrawlerRunsRepository } from "../repository/crawler-runs-repository";
 import { ImoveisRepository } from "../repository/imoveis-repository";
 import type { ImovelFeatures } from "../models/listing";
+import { isCompleteExtractedListing } from "../utils/imovel-validation";
 
 puppeteer.use(StealthPlugin());
 
@@ -123,9 +124,15 @@ export async function runScraper(
 
       let extracted: ExtractedListing[] = [];
       try {
-        extracted = (await config.extract(page)).filter(
-          (item) => typeof item.ref === "string" && item.ref.trim().length > 0,
-        );
+        const rawExtracted = await config.extract(page);
+        extracted = rawExtracted.filter(isCompleteExtractedListing);
+        const skippedIncomplete = rawExtracted.length - extracted.length;
+        if (skippedIncomplete > 0) {
+          Logger.info(
+            { site: config.siteName, page: pageNum, skippedIncomplete },
+            `Page ${pageNum} - skipped ${skippedIncomplete} incomplete listings`,
+          );
+        }
 
         if (maxListings !== undefined) {
           const remaining = maxListings - scrapedCounter;

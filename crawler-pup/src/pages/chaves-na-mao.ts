@@ -1,3 +1,7 @@
+import {
+  extractNeighborhoodFromTitle,
+  sanitizeNeighborhood,
+} from "../utils/neighborhood";
 import { parseCurrencyToNumber } from "../utils/number";
 import { parseScTitle } from "../utils/sc-imoveis-tools";
 import {
@@ -79,6 +83,11 @@ export function mapChavesNaMaoCard(
   const combinedZap = titleToJson(combined);
   const combinedSc = parseScTitle(combined);
   const loc = parseChavesNaMaoAddress(raw.address);
+  const city = loc.city ?? titleParsed.city ?? combinedSc.city;
+  const neighborhood =
+    sanitizeNeighborhood(loc.neighborhood, city) ??
+    extractNeighborhoodFromTitle(raw.title) ??
+    sanitizeNeighborhood(titleParsed.neighborhood, city);
 
   return {
     ref,
@@ -94,8 +103,8 @@ export function mapChavesNaMaoCard(
       bedroom: combinedZap.bedroom ?? combinedSc.bedroom,
       bathroom: combinedZap.bathroom ?? combinedSc.bathroom,
       garage: combinedZap.garage ?? combinedSc.garage,
-      neighborhood: loc.neighborhood ?? titleParsed.neighborhood,
-      city: loc.city ?? titleParsed.city ?? combinedSc.city,
+      neighborhood,
+      city,
       address: raw.address || titleParsed.address,
       title: raw.title,
     },

@@ -9,7 +9,9 @@
     "test": "bun test",
     "test:coverage": "bun test --coverage",
     "dev:fresh": "rm -f ./data/aluga.db && DB_TYPE=sqlite DATABASE_URL=sqlite://./data/aluga.db bun run src/index.ts",
-    "clean:olx": "bun run src/index.ts --clean-olx"
+    "clean:olx": "bun run src/index.ts --clean-olx",
+    "clean:incomplete": "bun run src/index.ts --clean-incomplete",
+    "repair:images": "bun run src/index.ts --clean-orphan-images"
   },
   "devDependencies": {
     "@types/bun": "latest"

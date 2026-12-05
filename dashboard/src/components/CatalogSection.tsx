@@ -1,4 +1,11 @@
-import { useEffect, useId, useMemo, useState, type CSSProperties } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useState,
+  type CSSProperties,
+} from "react";
 import {
   AlertTriangle,
   Bath,
@@ -35,9 +42,12 @@ import {
   buildCanonicalGroups,
   DEFAULT_FILTERS,
   filterAndSortImoveis,
+  isIncompleteImovel,
   isInvalidOlxRef,
   normalizeLocationKey,
+  resolveActiveImageSrc,
   type ImovelFilters,
+  type ImovelImage,
   type ImovelItem,
   type SortMode,
   type VisibilityMode,
@@ -47,14 +57,20 @@ import { KnollSelect } from "./KnollSelect";
 
 interface CatalogSectionProps {
   items: ImovelItem[];
+  incompleteImovelIds?: string[];
   onSelect: (item: ImovelItem) => void;
   onToggleFavorite: (item: ImovelItem) => void;
   onToggleHidden: (item: ImovelItem) => void;
   onDelete: (item: ImovelItem) => Promise<void>;
   onCleanInvalidOlx: (ids: string[]) => Promise<void>;
+  onCleanIncomplete?: (ids: string[]) => Promise<void>;
 }
 
 const PAGE_SIZE = 24;
+
+function buildImagesSignature(images: ImovelImage[]): string {
+  return images.map((img) => img.fullUrl).join("|");
+}
 
 function ImovelCard({
   item,
@@ -62,32 +78,55 @@ function ImovelCard({
   onToggleFavorite,
   onToggleHidden,
   onDelete,
+  onAllImagesFailed,
 }: {
   item: ImovelItem;
   onSelect: (item: ImovelItem) => void;
   onToggleFavorite: (item: ImovelItem) => void;
   onToggleHidden: (item: ImovelItem) => void;
   onDelete: (item: ImovelItem) => Promise<void>;
+  onAllImagesFailed?: (id: string, imagesSig: string) => void;
 }) {
   const [imgIdx, setImgIdx] = useState(0);
   const [failedUrls, setFailedUrls] = useState<Record<string, boolean>>({});
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  const availableImages = item.images.filter(
-    (img) => !failedUrls[img.thumbUrl],
-  );
+  const imagesSig = buildImagesSignature(item.images);
+
+  useEffect(() => {
+    setFailedUrls({});
+    setImgIdx(0);
+  }, [imagesSig]);
+
+  const availableImages = item.images
+    .map((img) => ({ img, src: resolveActiveImageSrc(img, failedUrls) }))
+    .filter(
+      (entry): entry is { img: ImovelImage; src: string } => entry.src !== null,
+    );
   const safeIdx =
     availableImages.length > 0
       ? Math.min(imgIdx, availableImages.length - 1)
       : 0;
-  const currentImg = availableImages[safeIdx];
+  const currentEntry = availableImages[safeIdx];
   const seen = formatRelativeSeen(item.updated || item.created);
+
+  useEffect(() => {
+    if (item.images.length > 0 && availableImages.length === 0) {
+      onAllImagesFailed?.(item.id, imagesSig);
+    }
+  }, [
+    item.id,
+    item.images.length,
+    availableImages.length,
+    imagesSig,
+    onAllImagesFailed,
+  ]);
 
   return (
     <article className="knoll-card knoll-card-interactive group flex flex-col overflow-hidden">
       <div className="p-2.5 pb-0">
         <div className="relative aspect-[4/3] w-full overflow-hidden rounded-lg border border-[#00000020] bg-[#E6E6FA]/50">
-          {currentImg ? (
+          {currentEntry ? (
             <button
               type="button"
               onClick={() => onSelect(item)}
@@ -95,14 +134,14 @@ function ImovelCard({
               aria-label={`Abrir galeria de ${item.title}`}
             >
               <img
-                src={currentImg.thumbUrl}
+                src={currentEntry.src}
                 alt=""
                 referrerPolicy="no-referrer"
                 loading="lazy"
                 onError={() =>
                   setFailedUrls((prev) => ({
                     ...prev,
-                    [currentImg.thumbUrl]: true,
+                    [currentEntry.src]: true,
                   }))
                 }
                 className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
@@ -350,21 +389,68 @@ function ImovelCard({
 
 export function CatalogSection({
   items,
+  incompleteImovelIds,
   onSelect,
   onToggleFavorite,
   onToggleHidden,
   onDelete,
   onCleanInvalidOlx,
+  onCleanIncomplete,
 }: CatalogSectionProps) {
   const [filters, setFilters] = useState<ImovelFilters>(DEFAULT_FILTERS);
   const [viewMode, setViewMode] = useState<"grid" | "table">("grid");
   const [page, setPage] = useState(1);
   const [cleaningOlx, setCleaningOlx] = useState(false);
+  const [cleaningIncomplete, setCleaningIncomplete] = useState(false);
+  const [brokenImagesById, setBrokenImagesById] = useState<
+    Record<string, string>
+  >({});
   const tableCaptionId = useId();
 
-  const invalidOlxIds = useMemo(
-    () => items.filter((i) => isInvalidOlxRef(i.ref)).map((i) => i.id),
+  const visibleItems = useMemo(
+    () => items.filter((i) => !isIncompleteImovel(i)),
     [items],
+  );
+
+  const allIncompleteIds = useMemo(
+    () => [
+      ...new Set([
+        ...(incompleteImovelIds ?? []),
+        ...items
+          .filter(isIncompleteImovel)
+          .map((i) => i.id)
+          .filter(Boolean),
+      ]),
+    ],
+    [incompleteImovelIds, items],
+  );
+
+  const handleAllImagesFailed = useCallback(
+    (id: string, imagesSig: string) => {
+      if (!imagesSig) return;
+      setBrokenImagesById((prev) =>
+        prev[id] === imagesSig ? prev : { ...prev, [id]: imagesSig },
+      );
+    },
+    [],
+  );
+
+  const brokenImageIds = useMemo(() => {
+    const sigById = new Map(
+      visibleItems.map((i) => [i.id, buildImagesSignature(i.images)]),
+    );
+    const ids = new Set<string>();
+    for (const [id, brokenSig] of Object.entries(brokenImagesById)) {
+      if (brokenSig && sigById.get(id) === brokenSig) {
+        ids.add(id);
+      }
+    }
+    return ids;
+  }, [visibleItems, brokenImagesById]);
+
+  const invalidOlxIds = useMemo(
+    () => visibleItems.filter((i) => isInvalidOlxRef(i.ref)).map((i) => i.id),
+    [visibleItems],
   );
 
   const filterOptions = useMemo(() => {
@@ -376,7 +462,7 @@ export function CatalogSection({
       ? normalizeLocationKey(filters.city)
       : "";
 
-    for (const item of items) {
+    for (const item of visibleItems) {
       if (item.portalName) portals.add(item.portalName);
       if (item.city) rawCities.push(item.city);
       if (
@@ -401,11 +487,11 @@ export function CatalogSection({
       neighborhoodLabelMap,
       propertyTypes: buildCanonicalGroups(rawPropertyTypes),
     };
-  }, [items, filters.city]);
+  }, [visibleItems, filters.city]);
 
   const filteredItems = useMemo(
-    () => filterAndSortImoveis(items, filters),
-    [items, filters],
+    () => filterAndSortImoveis(visibleItems, filters, undefined, brokenImageIds),
+    [visibleItems, filters, brokenImageIds],
   );
 
   useEffect(() => {
@@ -438,7 +524,9 @@ export function CatalogSection({
       perM2.length > 0
         ? perM2.reduce((sum, v) => sum + v, 0) / perM2.length
         : 0;
-    const favoritesCount = items.filter((i) => i.favorite && !i.hidden).length;
+    const favoritesCount = visibleItems.filter(
+      (i) => i.favorite && !i.hidden,
+    ).length;
 
     return {
       medianRent: computeMedian(rents),
@@ -446,7 +534,7 @@ export function CatalogSection({
       avgPerM2,
       favoritesCount,
     };
-  }, [filteredItems, items]);
+  }, [filteredItems, visibleItems]);
 
   async function handleCleanOlx() {
     if (invalidOlxIds.length === 0) return;
@@ -455,6 +543,16 @@ export function CatalogSection({
       await onCleanInvalidOlx(invalidOlxIds);
     } finally {
       setCleaningOlx(false);
+    }
+  }
+
+  async function handleCleanIncomplete() {
+    if (!onCleanIncomplete || allIncompleteIds.length === 0) return;
+    setCleaningIncomplete(true);
+    try {
+      await onCleanIncomplete(allIncompleteIds);
+    } finally {
+      setCleaningIncomplete(false);
     }
   }
 
@@ -496,6 +594,33 @@ export function CatalogSection({
         </div>
       )}
 
+      {allIncompleteIds.length > 0 && onCleanIncomplete && (
+        <div className="knoll-card flex flex-wrap items-center justify-between gap-3 bg-[#FADCE0] px-4 py-3 text-sm text-[#2D2D2D]">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle
+              className="h-5 w-5 shrink-0 text-[#9F2D3B]"
+              aria-hidden="true"
+            />
+            <span>
+              Encontrados{" "}
+              <strong className="font-mono">{allIncompleteIds.length}</strong>{" "}
+              imóveis sem valor ou descrição (já ocultados do catálogo).
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={cleaningIncomplete}
+            onClick={handleCleanIncomplete}
+            className="knoll-btn-primary inline-flex items-center gap-1.5 !py-1.5 text-xs disabled:opacity-60"
+          >
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            {cleaningIncomplete
+              ? "Removendo..."
+              : "Remover imóveis incompletos"}
+          </button>
+        </div>
+      )}
+
       <section aria-label="Resumo e filtros do catálogo" className="knoll-card">
         <div
           aria-label="Resumo dos imóveis"
@@ -506,7 +631,7 @@ export function CatalogSection({
             <p className="mt-0.5 font-mono text-xl font-bold text-[#2D2D2D]">
               {filteredItems.length}
               <span className="ml-1 text-xs font-normal text-[#5C5559]">
-                / {items.length}
+                / {visibleItems.length}
               </span>
             </p>
           </div>
@@ -905,6 +1030,7 @@ export function CatalogSection({
               onToggleFavorite={onToggleFavorite}
               onToggleHidden={onToggleHidden}
               onDelete={onDelete}
+              onAllImagesFailed={handleAllImagesFailed}
             />
           ))}
         </section>

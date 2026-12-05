@@ -34,6 +34,7 @@ type ActiveTab = "imoveis" | "portais" | "monitoramento";
 const EMPTY_SNAPSHOT: DashboardSnapshot = {
   listings: [],
   imoveis: [],
+  incompleteImovelIds: [],
   runs: [],
   logs: [],
   runsAvailable: true,
@@ -174,6 +175,27 @@ export function App() {
         err instanceof Error
           ? err.message
           : "Erro ao remover anúncios inválidos da OLX.",
+      );
+    }
+  }
+
+  async function handleCleanIncomplete(ids: string[]) {
+    try {
+      const deleted = await deleteImovelRecords(pb, ids);
+      const idSet = new Set(ids);
+      setSnapshot((prev) => ({
+        ...prev,
+        imoveis: prev.imoveis.filter((entry) => !idSet.has(entry.id)),
+        incompleteImovelIds: prev.incompleteImovelIds.filter(
+          (id) => !idSet.has(id),
+        ),
+      }));
+      showNotice(`${deleted} imóveis incompletos removidos.`);
+    } catch (err) {
+      setLoadError(
+        err instanceof Error
+          ? err.message
+          : "Erro ao remover imóveis incompletos.",
       );
     }
   }
@@ -341,11 +363,13 @@ export function App() {
         ) : activeTab === "imoveis" ? (
           <CatalogSection
             items={snapshot.imoveis}
+            incompleteImovelIds={snapshot.incompleteImovelIds}
             onSelect={setSelectedImovel}
             onToggleFavorite={(item) => void handleToggleFlag(item, "favorite")}
             onToggleHidden={(item) => void handleToggleFlag(item, "hidden")}
             onDelete={handleDeleteImovel}
             onCleanInvalidOlx={handleCleanInvalidOlx}
+            onCleanIncomplete={handleCleanIncomplete}
           />
         ) : activeTab === "portais" ? (
           <PortalsSection

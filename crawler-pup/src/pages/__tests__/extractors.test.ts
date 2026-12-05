@@ -1,4 +1,5 @@
 import { describe, test, expect } from "bun:test";
+import { isCompleteExtractedListing } from "../../utils/imovel-validation";
 import { mapChavesNaMaoCard } from "../chaves-na-mao";
 import {
   buildQueryPageUrl,
@@ -7,7 +8,11 @@ import {
   parseJsonLdBlocks,
   resolveListingUrl,
 } from "../extractors";
-import { mapImoveisScCard, parseImoveisScDetailHtml } from "../imoveis-sc";
+import {
+  IMOVEIS_SC_SELECTORS,
+  mapImoveisScCard,
+  parseImoveisScDetailHtml,
+} from "../imoveis-sc";
 import { isValidOlxImovelUrl, mapOlxCard } from "../olx-imoveis";
 import { mapVivarealCard } from "../vivareal-imoveis";
 
@@ -431,5 +436,156 @@ describe("DOM card mappers", () => {
     expect(cardListing?.features.price_condominio).toBe(430);
     expect(cardListing?.features.price_iptu).toBe(95);
     expect(cardListing?.features.garage).toBe(2);
+  });
+
+  test("mapImoveisScCard ignores Cond/IPTU strings as neighborhood and filters incomplete DOM cards after merge", () => {
+    const brokenDom = mapImoveisScCard({
+      title: "",
+      href: "/joinville/alugar/apartamento/broken-1.html",
+      address: "Cond. R$ 570",
+      price: "",
+      extraPrice: "Cond. R$ 570",
+      image: "https://assets.imoveis-sc.com.br/broken.webp",
+    });
+    expect(brokenDom).not.toBeNull();
+    expect(brokenDom?.features.neighborhood).toBeUndefined();
+    expect(brokenDom?.features.price_condominio).toBe(570);
+
+    const addressCondOnly = mapImoveisScCard({
+      title: "",
+      href: "/joinville/alugar/apartamento/broken-2.html",
+      address: "Cond.",
+      price: "",
+      extraPrice: "",
+      image: "",
+    });
+    expect(addressCondOnly?.features.neighborhood).toBeUndefined();
+
+    const jsonLdValid = parseJsonLdBlocks([
+      {
+        "@type": "ItemList",
+        itemListElement: [
+          {
+            "@type": "ListItem",
+            position: 1,
+            item: {
+              "@type": "Product",
+              name: "Apartamento 2 quartos no Bairro Glória",
+              url: "https://www.imoveis-sc.com.br/joinville/alugar/apartamento/valid-1.html",
+              offers: { price: 2200 },
+              address: { addressLocality: "Joinville", addressRegion: "SC" },
+            },
+          },
+        ],
+      },
+    ]);
+
+    const domEnrichForValid = mapImoveisScCard({
+      title: "",
+      href: "/joinville/alugar/apartamento/valid-1.html",
+      address: "Cond. R$ 420",
+      price: "",
+      extraPrice: "Cond. R$ 420",
+      image: "",
+    });
+
+    const merged = mergeListingsWithDom(
+      jsonLdValid,
+      [brokenDom, addressCondOnly, domEnrichForValid].filter(
+        (x): x is NonNullable<typeof x> => x !== null,
+      ),
+    ).filter(isCompleteExtractedListing);
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.ref).toBe(
+      "https://www.imoveis-sc.com.br/joinville/alugar/apartamento/valid-1.html",
+    );
+    expect(merged[0]?.features.price_aluguel).toBe(2200);
+    expect(merged[0]?.features.price_condominio).toBe(420);
+  });
+
+  test("mapImoveisScCard ignores spec-line address and selectors route p[class*='truncate'] to extraPrice", () => {
+    expect(IMOVEIS_SC_SELECTORS.address).not.toContain('p[class*="truncate"]');
+    expect(IMOVEIS_SC_SELECTORS.extraPrice).toContain('p[class*="truncate"]');
+
+    const recoveredFromTitle = mapImoveisScCard({
+      title: "Apartamento no Bairro América em Joinville - 1234",
+      href: "/joinville/alugar/apartamento/america/apto-1.html",
+      address: "1 Quarto·1 Vaga·32m²",
+      price: "R$ 2.100",
+      extraPrice: "1 Quarto·1 Vaga·32m²",
+      image: "",
+    });
+    expect(recoveredFromTitle?.features.neighborhood).toBe("América");
+    expect(recoveredFromTitle?.features.address).toBe("América");
+    expect(recoveredFromTitle?.features.bedroom).toBe(1);
+    expect(recoveredFromTitle?.features.garage).toBe(1);
+    expect(recoveredFromTitle?.features.area_m2).toBe(32);
+
+    const recoveredFromUrl = mapImoveisScCard({
+      title: "Apartamento moderno 1 quarto",
+      href: "/joinville/alugar/apartamento/boehmerwald/apto-2.html",
+      address: "1 Quarto·1 Vaga·40m²",
+      price: "R$ 1.800",
+      extraPrice: "1 Quarto·1 Vaga·40m²",
+      image: "",
+    });
+    expect(recoveredFromUrl?.features.neighborhood).toBe("Boehmerwald");
+    expect(recoveredFromUrl?.features.address).toBe("Boehmerwald");
+
+    const unrecoverable = mapImoveisScCard({
+      title: "Apartamento compacto",
+      href: "/joinville/alugar/apartamento/apto-3.html",
+      address: "1 Quarto·2 Vagas·111...",
+      price: "R$ 1.500",
+      extraPrice: "",
+      image: "",
+    });
+    expect(unrecoverable?.features.neighborhood).toBeUndefined();
+    expect(unrecoverable?.features.address).toBeUndefined();
+  });
+
+  test("parseJsonLdBlocks prefers structured addressLocality over noisy title text", () => {
+    const blocks = [
+      {
+        "@type": "RealEstateListing",
+        offers: {
+          itemListElement: [
+            {
+              url: "https://www.chavesnamao.com.br/imovel/999/",
+              name: "Apartamento para alugar em excelente localização com 2 quartos, Joinville",
+              price: "2500",
+              itemOffered: {
+                address: {
+                  addressLocality: "América",
+                  addressRegion: "Joinville, SC",
+                },
+              },
+            },
+          ],
+        },
+      },
+    ];
+
+    const listings = parseJsonLdBlocks(blocks);
+    expect(listings).toHaveLength(1);
+    expect(listings[0]?.features.neighborhood).toBe("América");
+    expect(listings[0]?.features.city).toBe("Joinville");
+  });
+
+  test("mapOlxCard does not leak extraPrice into neighborhood when address only has city", () => {
+    const listing = mapOlxCard({
+      title: "Apartamento em ótimo estado para alugar",
+      href: "https://sc.olx.com.br/norte-de-santa-catarina/imoveis/apto-999",
+      address: "Joinville",
+      price: "R$ 1.900",
+      extraPrice: "1 Quarto·1 Vaga·32m² Condomínio R$ 300",
+      image: "",
+    });
+
+    expect(listing?.features.city).toBe("Joinville");
+    expect(listing?.features.neighborhood).toBeUndefined();
+    expect(listing?.features.area_m2).toBe(32);
+    expect(listing?.features.price_condominio).toBe(300);
   });
 });

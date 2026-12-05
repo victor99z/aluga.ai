@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { isIncompleteImovelRecord } from "../utils/imovel-validation";
 import {
   DEFAULT_SEED_LISTINGS,
   type CrawlerLogInsert,
@@ -324,6 +325,34 @@ export class SqliteAdapter implements DbAdapter {
     })();
 
     return rows.length;
+  }
+
+  async deleteIncompleteImoveis(): Promise<number> {
+    const rows = this.db
+      .prepare(
+        "SELECT id, text_description, price_aluguel, features FROM imoveis_temp",
+      )
+      .all() as Array<{
+      id: string;
+      text_description: string | null;
+      price_aluguel: number | null;
+      features: string | null;
+    }>;
+
+    const incompleteIds = rows
+      .filter((row) => isIncompleteImovelRecord(row))
+      .map((row) => row.id);
+
+    if (incompleteIds.length === 0) return 0;
+
+    const deleteStmt = this.db.prepare("DELETE FROM imoveis_temp WHERE id = ?");
+    this.db.transaction(() => {
+      for (const id of incompleteIds) {
+        deleteStmt.run(id);
+      }
+    })();
+
+    return incompleteIds.length;
   }
 
   async countImoveis(): Promise<number> {

@@ -23,7 +23,7 @@ import {
   formatPortalLabel,
   formatRelativeSeen,
 } from "../lib/format";
-import type { ImovelItem } from "../lib/pocketbase";
+import { resolveActiveImageSrc, type ImovelItem } from "../lib/pocketbase";
 
 interface ImovelDetailDialogProps {
   item: ImovelItem | null;
@@ -238,33 +238,38 @@ export function ImovelDetailDialog({
 
               {availableImages.length > 1 && (
                 <div className="flex gap-2 overflow-x-auto pb-1">
-                  {availableImages.map((img, idx) => (
-                    <button
-                      key={`${img.fullUrl}-${idx}`}
-                      type="button"
-                      onClick={() => setActiveImageIdx(idx)}
-                      aria-label={`Ver foto ${idx + 1}`}
-                      className={`h-16 w-20 shrink-0 overflow-hidden rounded-lg border-2 transition ${
-                        idx === safeImageIdx
-                          ? "border-[#2D2D2D] shadow-sm"
-                          : "border-[#00000020] opacity-70 hover:opacity-100"
-                      }`}
-                    >
-                      <img
-                        src={img.thumbUrl}
-                        alt=""
-                        referrerPolicy="no-referrer"
-                        loading="lazy"
-                        onError={() =>
-                          setFailedUrls((prev) => ({
-                            ...prev,
-                            [img.fullUrl]: true,
-                          }))
-                        }
-                        className="h-full w-full object-cover"
-                      />
-                    </button>
-                  ))}
+                  {availableImages.map((img, idx) => {
+                    const thumbSrc = resolveActiveImageSrc(img, failedUrls);
+                    return (
+                      <button
+                        key={`${img.fullUrl}-${idx}`}
+                        type="button"
+                        onClick={() => setActiveImageIdx(idx)}
+                        aria-label={`Ver foto ${idx + 1}`}
+                        className={`h-16 w-20 shrink-0 overflow-hidden rounded-lg border-2 transition ${
+                          idx === safeImageIdx
+                            ? "border-[#2D2D2D] shadow-sm"
+                            : "border-[#00000020] opacity-70 hover:opacity-100"
+                        }`}
+                      >
+                        {thumbSrc && (
+                          <img
+                            src={thumbSrc}
+                            alt=""
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            onError={() =>
+                              setFailedUrls((prev) => ({
+                                ...prev,
+                                [thumbSrc]: true,
+                              }))
+                            }
+                            className="h-full w-full object-cover"
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>

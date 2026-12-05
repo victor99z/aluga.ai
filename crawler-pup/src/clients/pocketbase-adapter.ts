@@ -1,6 +1,7 @@
 import PocketBase, { ClientResponseError } from "pocketbase";
 import { Logger } from "../config/logger";
 import { DownloadImageAndCreateFile } from "../utils/download-image";
+import { isIncompleteImovelRecord } from "../utils/imovel-validation";
 import {
   DEFAULT_SEED_LISTINGS,
   type CrawlerLogInsert,
@@ -57,6 +58,46 @@ export interface PocketBaseAdapterOptions {
   uploadImages?: boolean;
   client?: PocketBase;
   downloadImageFn?: (url: string) => Promise<File | null>;
+  checkFileStatusFn?: (url: string) => Promise<number>;
+}
+
+const IMAGE_CHECK_CONCURRENCY = 10;
+
+async function defaultCheckFileStatus(url: string): Promise<number> {
+  try {
+    const head = await fetch(url, { method: "HEAD" });
+    if (head.status !== 405) return head.status;
+    const get = await fetch(url, {
+      method: "GET",
+      headers: { Range: "bytes=0-0" },
+    });
+    return get.status;
+  } catch {
+    return 0;
+  }
+}
+
+function parseExistingImageEntries(raw: unknown): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith("[")) {
+      return parseImageUrls(trimmed);
+    }
+    return [trimmed];
+  }
+  return [];
+}
+
+function isExternalUrl(entry: string): boolean {
+  return /^https?:\/\//i.test(entry);
 }
 
 function getHttpStatus(err: unknown): number | undefined {
@@ -193,7 +234,13 @@ export class PocketBaseAdapter implements DbAdapter {
   private token?: string;
   private uploadImages: boolean;
   private downloadImageFn: (url: string) => Promise<File | null>;
+  private checkFileStatusFn: (url: string) => Promise<number>;
+  private hasCustomCheckFileStatusFn: boolean;
   private authPromise: Promise<void> | null = null;
+  private existingImageMeta = new Map<
+    string,
+    { collection: string; files: string[] }
+  >();
 
   private useFallbackRuns = false;
   private fallbackRuns: CrawlerRunRow[] = [];
@@ -220,6 +267,8 @@ export class PocketBaseAdapter implements DbAdapter {
     this.uploadImages =
       opts.uploadImages ?? process.env.POCKETBASE_UPLOAD_IMAGES !== "false";
     this.downloadImageFn = opts.downloadImageFn ?? DownloadImageAndCreateFile;
+    this.hasCustomCheckFileStatusFn = typeof opts.checkFileStatusFn === "function";
+    this.checkFileStatusFn = opts.checkFileStatusFn ?? defaultCheckFileStatus;
   }
 
   private async ensureAuth(): Promise<void> {
@@ -361,8 +410,74 @@ export class PocketBaseAdapter implements DbAdapter {
     }
   }
 
+  private buildFileUrl(collection: string, recordId: string, filename: string): string {
+    const base = (this.pb.baseURL ?? "").replace(/\/+$/, "");
+    return `${base}/api/files/${encodeURIComponent(collection)}/${encodeURIComponent(recordId)}/${encodeURIComponent(filename)}`;
+  }
+
+  private cacheRecordImageMeta(record: Record<string, unknown>): {
+    collection: string;
+    files: string[];
+  } {
+    const id = String(record.id ?? "");
+    const collection =
+      (typeof record.collectionId === "string" && record.collectionId) ||
+      (typeof record.collectionName === "string" && record.collectionName) ||
+      COLLECTIONS.IMOVEIS;
+    const files = parseExistingImageEntries(record.images);
+    const meta = { collection, files };
+    if (id) {
+      this.existingImageMeta.set(id, meta);
+    }
+    return meta;
+  }
+
+  private async partitionExistingImages(
+    recordId: string,
+    meta: { collection: string; files: string[] },
+  ): Promise<{
+    externalEntries: string[];
+    healthyPbFiles: string[];
+    missingPbFiles: string[];
+  }> {
+    const externalEntries = meta.files.filter(isExternalUrl);
+    const pbFilenames = meta.files.filter((entry) => !isExternalUrl(entry));
+    const canVerifyRemote =
+      this.hasCustomCheckFileStatusFn ||
+      /^https?:\/\//i.test(this.pb.baseURL ?? "");
+
+    if (pbFilenames.length === 0 || !canVerifyRemote) {
+      return {
+        externalEntries,
+        healthyPbFiles: pbFilenames,
+        missingPbFiles: [],
+      };
+    }
+
+    const statuses = await Promise.all(
+      pbFilenames.map((filename) =>
+        this.checkFileStatusFn(
+          this.buildFileUrl(meta.collection, recordId, filename),
+        ),
+      ),
+    );
+
+    const healthyPbFiles: string[] = [];
+    const missingPbFiles: string[] = [];
+    pbFilenames.forEach((filename, idx) => {
+      if (statuses[idx] === 404) {
+        missingPbFiles.push(filename);
+      } else {
+        healthyPbFiles.push(filename);
+      }
+    });
+
+    return { externalEntries, healthyPbFiles, missingPbFiles };
+  }
+
   private async buildImovelPayload(
     data: ImovelInsert | ImovelUpdate,
+    opts?: { skipImages?: boolean },
   ): Promise<Record<string, unknown>> {
     const payload: Record<string, unknown> = {
       text_description: data.textDescription ?? "",
@@ -384,7 +499,7 @@ export class PocketBaseAdapter implements DbAdapter {
       payload.ref = data.ref;
     }
 
-    if (this.uploadImages) {
+    if (this.uploadImages && !opts?.skipImages) {
       const urls = parseImageUrls(data.images);
       if (urls.length > 0) {
         const downloaded = await Promise.all(
@@ -405,11 +520,12 @@ export class PocketBaseAdapter implements DbAdapter {
     try {
       const record = await this.pb
         .collection(COLLECTIONS.IMOVEIS)
-        .getFirstListItem<{ id: string }>(
+        .getFirstListItem<Record<string, unknown>>(
           this.pb.filter("ref = {:ref}", { ref }),
-          { fields: "id" },
+          { fields: "id,images,collectionId,collectionName" },
         );
-      return { id: record.id };
+      this.cacheRecordImageMeta(record);
+      return { id: String(record.id) };
     } catch (err) {
       if (isNotFoundError(err)) return null;
       throw err;
@@ -447,8 +563,49 @@ export class PocketBaseAdapter implements DbAdapter {
 
   async updateImovel(id: string, data: ImovelUpdate): Promise<void> {
     await this.ensureAuth();
-    const payload = await this.buildImovelPayload(data);
+
+    let skipImages = false;
+    let missingPbFiles: string[] = [];
+    let healthyPbFiles: string[] = [];
+
+    if (this.uploadImages) {
+      let meta = this.existingImageMeta.get(id);
+      if (!meta) {
+        try {
+          const rec = await this.pb
+            .collection(COLLECTIONS.IMOVEIS)
+            .getOne<Record<string, unknown>>(id, {
+              fields: "id,images,collectionId,collectionName",
+            });
+          meta = this.cacheRecordImageMeta(rec);
+        } catch {
+          // Proceed with upload if metadata pre-check is unavailable.
+        }
+      }
+
+      if (meta && meta.files.length > 0) {
+        const partitioned = await this.partitionExistingImages(id, meta);
+        missingPbFiles = partitioned.missingPbFiles;
+        healthyPbFiles = partitioned.healthyPbFiles;
+        skipImages =
+          healthyPbFiles.length > 0 &&
+          missingPbFiles.length === 0 &&
+          partitioned.externalEntries.length === 0;
+      }
+    }
+
+    const payload = await this.buildImovelPayload(data, { skipImages });
+    const filesToRemove =
+      "images" in payload
+        ? [...missingPbFiles, ...healthyPbFiles]
+        : missingPbFiles;
+    if (filesToRemove.length > 0) {
+      await this.pb
+        .collection(COLLECTIONS.IMOVEIS)
+        .update(id, { "images-": filesToRemove });
+    }
     await this.pb.collection(COLLECTIONS.IMOVEIS).update(id, payload);
+    this.existingImageMeta.delete(id);
   }
 
   async patchImovel(id: string, data: ImovelPatch): Promise<void> {
@@ -518,6 +675,78 @@ export class PocketBaseAdapter implements DbAdapter {
     });
 
     return this.deleteImovelRecordsInBatches(invalid);
+  }
+
+  async deleteIncompleteImoveis(): Promise<number> {
+    await this.ensureAuth();
+    const records = await this.pb
+      .collection(COLLECTIONS.IMOVEIS)
+      .getFullList<Record<string, unknown>>({
+        fields: "id,text_description,price_aluguel,features",
+      });
+
+    const incomplete = records
+      .filter((rec) => isIncompleteImovelRecord(rec))
+      .map((rec) => ({ id: String(rec.id ?? "") }))
+      .filter((rec) => rec.id.length > 0);
+
+    return this.deleteImovelRecordsInBatches(incomplete);
+  }
+
+  async cleanOrphanImages(): Promise<{
+    checked: number;
+    repaired: number;
+    removedFiles: number;
+  }> {
+    await this.ensureAuth();
+    const records = await this.pb
+      .collection(COLLECTIONS.IMOVEIS)
+      .getFullList<Record<string, unknown>>({
+        fields: "id,images,collectionId,collectionName",
+      });
+
+    let checked = 0;
+    let repaired = 0;
+    let removedFiles = 0;
+
+    const candidates = records.filter((rec) =>
+      parseExistingImageEntries(rec.images).some((entry) => !isExternalUrl(entry)),
+    );
+
+    for (let i = 0; i < candidates.length; i += IMAGE_CHECK_CONCURRENCY) {
+      const chunk = candidates.slice(i, i + IMAGE_CHECK_CONCURRENCY);
+      const inspections = await Promise.all(
+        chunk.map(async (rec) => {
+          const id = String(rec.id ?? "");
+          const meta = this.cacheRecordImageMeta(rec);
+          checked++;
+          const { missingPbFiles } = await this.partitionExistingImages(id, meta);
+          return { id, missingPbFiles };
+        }),
+      );
+
+      for (const { id, missingPbFiles } of inspections) {
+        if (!id || missingPbFiles.length === 0) continue;
+        try {
+          await this.pb
+            .collection(COLLECTIONS.IMOVEIS)
+            .update(id, { "images-": missingPbFiles });
+          this.existingImageMeta.delete(id);
+          repaired++;
+          removedFiles += missingPbFiles.length;
+        } catch (err) {
+          Logger.warn(
+            {
+              id,
+              err: err instanceof Error ? err.message : String(err),
+            },
+            "Failed to remove orphan image filenames from record",
+          );
+        }
+      }
+    }
+
+    return { checked, repaired, removedFiles };
   }
 
   async countImoveis(): Promise<number> {

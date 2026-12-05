@@ -66,6 +66,24 @@ describe("ImoveisRepository (SqliteAdapter :memory:)", () => {
     expect(rows[0]?.propertyType).toBe("Apartamento");
   });
 
+  test("create strips bugged spec-line neighborhoods before persisting", async () => {
+    const ref = "https://www.imoveis-sc.com.br/joinville/alugar/apartamento/123.html";
+    await ImoveisRepository.create({
+      ref,
+      text_description: "Apartamento compacto",
+      features: {
+        price_aluguel: 1600,
+        neighborhood: "1 Quarto·1 Vaga·32m²",
+        city: "Joinville",
+      },
+    });
+
+    const rows = await ImoveisRepository.getByRef(ref);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.neighborhood).toBeNull();
+    expect(rows[0]?.city).toBe("Joinville");
+  });
+
   test("create rejects empty ref", async () => {
     expect(
       ImoveisRepository.create({ ref: "   ", text_description: "Inválido" }),
@@ -152,6 +170,62 @@ describe("ImoveisRepository (SqliteAdapter :memory:)", () => {
     expect(await ImoveisRepository.getByRef(otherSite)).toHaveLength(1);
     expect(await ImoveisRepository.getByRef(invalidVi)).toHaveLength(0);
     expect(await ImoveisRepository.getByRef(invalidCat)).toHaveLength(0);
+  });
+
+  test("deleteIncompleteInBatch deletes only incomplete imoveis while preserving complete rows", async () => {
+    const validRef = "https://www.imoveis-sc.com.br/valid-1.html";
+    const jsonTitleRef = "https://www.chavesnamao.com.br/imovel/valid-2/";
+    const fallbackPriceRef = "https://www.olx.com.br/imoveis/valid-3";
+    const noPriceRef = "https://www.imoveis-sc.com.br/no-price.html";
+    const condoOnlyRef = "https://www.imoveis-sc.com.br/condo-only.html";
+    const untitledRef = "https://www.imoveis-sc.com.br/untitled.html";
+    const emptyJsonRef = "https://www.imoveis-sc.com.br/empty-json.html";
+
+    await ImoveisRepository.create({
+      ref: validRef,
+      text_description: "Apartamento Costa e Silva",
+      features: { price_aluguel: 2000 },
+    });
+    await ImoveisRepository.create({
+      ref: jsonTitleRef,
+      text_description: JSON.stringify({ title: "Apartamento Itaum", area_m2: 50 }),
+      features: { price_aluguel: 1800 },
+    });
+    await ImoveisRepository.create({
+      ref: fallbackPriceRef,
+      text_description: "",
+      features: { price_aluguel: 1650, title: "Casa Vila Nova" },
+    });
+    await ImoveisRepository.create({
+      ref: noPriceRef,
+      text_description: "Casa sem valor",
+      features: { price_aluguel: 0 },
+    });
+    await ImoveisRepository.create({
+      ref: condoOnlyRef,
+      text_description: "",
+      features: { price_aluguel: 0, price_condominio: 570 },
+    });
+    await ImoveisRepository.create({
+      ref: untitledRef,
+      text_description: "Imóvel sem título",
+      features: { price_aluguel: 1900 },
+    });
+    await ImoveisRepository.create({
+      ref: emptyJsonRef,
+      text_description: "{}",
+      features: { price_aluguel: 1900 },
+    });
+
+    const result = await ImoveisRepository.deleteIncompleteInBatch();
+    expect(result.deleted).toBe(4);
+    expect(await ImoveisRepository.getByRef(validRef)).toHaveLength(1);
+    expect(await ImoveisRepository.getByRef(jsonTitleRef)).toHaveLength(1);
+    expect(await ImoveisRepository.getByRef(fallbackPriceRef)).toHaveLength(1);
+    expect(await ImoveisRepository.getByRef(noPriceRef)).toHaveLength(0);
+    expect(await ImoveisRepository.getByRef(condoOnlyRef)).toHaveLength(0);
+    expect(await ImoveisRepository.getByRef(untitledRef)).toHaveLength(0);
+    expect(await ImoveisRepository.getByRef(emptyJsonRef)).toHaveLength(0);
   });
 
   test("getListingById throws for missing listing", async () => {

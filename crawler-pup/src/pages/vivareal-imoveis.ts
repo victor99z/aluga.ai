@@ -1,3 +1,7 @@
+import {
+  extractNeighborhoodFromTitle,
+  sanitizeNeighborhood,
+} from "../utils/neighborhood";
 import { parseCurrencyToNumber } from "../utils/number";
 import {
   rawIptuAndCondominioToNumbers,
@@ -43,6 +47,10 @@ export function mapVivarealCard(
   const fallbackNeighborhood = raw.address
     ? raw.address.split(",")[0]?.trim()
     : undefined;
+  const neighborhood =
+    extractNeighborhoodFromTitle(raw.title) ??
+    sanitizeNeighborhood(titleParsed.neighborhood, titleParsed.city) ??
+    sanitizeNeighborhood(fallbackNeighborhood, titleParsed.city);
 
   return {
     ref,
@@ -56,7 +64,7 @@ export function mapVivarealCard(
       bedroom: titleParsed.bedroom,
       bathroom: titleParsed.bathroom,
       garage: titleParsed.garage,
-      neighborhood: titleParsed.neighborhood ?? fallbackNeighborhood,
+      neighborhood,
       city: titleParsed.city,
       address: raw.address || titleParsed.address,
       title: raw.title,
